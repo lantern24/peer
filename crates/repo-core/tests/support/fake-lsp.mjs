@@ -63,6 +63,15 @@ function receive(message) {
       params.capabilities.experimental?.serverStatusNotification === true;
     if (process.env.PEER_FAKE_LOG)
       fs.appendFileSync(process.env.PEER_FAKE_LOG, `${root}\n`);
+    if (process.env.PEER_FAKE_ENV_LOG)
+      fs.writeFileSync(
+        process.env.PEER_FAKE_ENV_LOG,
+        JSON.stringify({
+          PATH: process.env.PATH ?? null,
+          GOPATH: process.env.GOPATH ?? null,
+          GOMODCACHE: process.env.GOMODCACHE ?? null,
+        }),
+      );
     send({
       id,
       result: {

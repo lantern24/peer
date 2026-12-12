@@ -90,96 +90,330 @@ fn configuration(settings: &Value, section: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-// Finder does not inherit the user's terminal PATH. Recover it once, only for
-// language-server children; never mutate the multithreaded app's environment.
-#[cfg(target_os = "macos")]
-async fn login_shell_path() -> Option<&'static std::ffi::OsStr> {
-    static PATH: tokio::sync::OnceCell<Option<std::ffi::OsString>> =
-        tokio::sync::OnceCell::const_new();
-    PATH.get_or_init(|| async {
-        match read_login_shell_path().await {
-            Ok(path) => Some(path),
+// GUI launchers on macOS and Linux often omit the user's terminal environment.
+// Recover PATH and Go workspace paths once, only for language-server children;
+// never mutate the multithreaded app's environment.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellEnv {
+    path: std::ffi::OsString,
+    gopath: Option<std::ffi::OsString>,
+    gomodcache: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+fn is_go_server(config: &LanguageServer) -> bool {
+    config
+        .languages
+        .values()
+        .any(|language| language.eq_ignore_ascii_case("go"))
+}
+
+#[cfg(unix)]
+fn needs_login_shell_env(config: &LanguageServer) -> bool {
+    if !config.env.contains_key("PATH") {
+        return true;
+    }
+    is_go_server(config)
+        && ((!config.env.contains_key("GOPATH") && std::env::var_os("GOPATH").is_none())
+            || (!config.env.contains_key("GOMODCACHE") && std::env::var_os("GOMODCACHE").is_none()))
+}
+
+#[cfg(unix)]
+fn default_login_shell() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "/bin/zsh"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        }
+    }
+}
+
+#[cfg(unix)]
+fn shell_env_probe(shell: &Path) -> &'static [u8] {
+    match shell.file_name().and_then(|name| name.to_str()) {
+        // Assign optional variables in `if (...) then ... endif` blocks (csh
+        // expands single-line `if` bodies even when false) before a single
+        // printf so interactive prompts cannot interleave inside the frame.
+        Some("csh" | "tcsh") => concat!(
+            "set _peer_p = \"\"\n",
+            "if ($?PATH) then\nset _peer_p = \"$PATH\"\nendif\n",
+            "set _peer_gp = \"\"\n",
+            "if ($?GOPATH) then\nset _peer_gp = \"$GOPATH\"\nendif\n",
+            "set _peer_mc = \"\"\n",
+            "if ($?GOMODCACHE) then\nset _peer_mc = \"$GOMODCACHE\"\nendif\n",
+            "printf '\\0PEER_ENV\\0PATH\\0%s\\0GOPATH\\0%s\\0GOMODCACHE\\0%s\\0PEER_END\\0' \"$_peer_p\" \"$_peer_gp\" \"$_peer_mc\"\n",
+            "exit\n",
+        )
+        .as_bytes(),
+        Some("fish") => concat!(
+            "begin; printf '\\0PEER_ENV\\0'; ",
+            "if set -q PATH; printf 'PATH\\0%s\\0' (string join : -- $PATH); end; ",
+            "if set -q GOPATH; printf 'GOPATH\\0%s\\0' (string join : -- $GOPATH); end; ",
+            "if set -q GOMODCACHE; printf 'GOMODCACHE\\0%s\\0' (string join : -- $GOMODCACHE); end; ",
+            "printf 'PEER_END\\0'; end\n",
+            "exit\n",
+        )
+        .as_bytes(),
+        _ => b"printf '\\0PEER_ENV\\0PATH\\0%s\\0GOPATH\\0%s\\0GOMODCACHE\\0%s\\0PEER_END\\0' \"${PATH-}\" \"${GOPATH-}\" \"${GOMODCACHE-}\"\nexit\n",
+    }
+}
+
+#[cfg(unix)]
+fn is_system_path_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(
+            "/usr/local/sbin"
+                | "/usr/local/bin"
+                | "/usr/sbin"
+                | "/usr/bin"
+                | "/sbin"
+                | "/bin"
+                | "/usr/games"
+                | "/usr/local/games"
+                | "/snap/bin"
+        )
+    )
+}
+
+#[cfg(unix)]
+fn merge_paths(
+    inherited: Option<&std::ffi::OsStr>,
+    shell_path: &std::ffi::OsStr,
+) -> std::ffi::OsString {
+    use std::collections::HashSet;
+
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |dir: std::path::PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            merged.push(dir);
+        }
+    };
+    let inherited_dirs: Vec<_> = inherited
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    // Keep session-specific inherited directories (active terminal toolchains,
+    // CI setups) ahead of the default login shell, while letting login-shell
+    // user directories take precedence over bare OS system directories.
+    for dir in &inherited_dirs {
+        if !is_system_path_dir(dir) {
+            push(dir.clone());
+        }
+    }
+    for dir in std::env::split_paths(shell_path) {
+        push(dir);
+    }
+    for dir in inherited_dirs {
+        push(dir);
+    }
+    std::env::join_paths(merged).unwrap_or_else(|_| shell_path.to_os_string())
+}
+
+#[cfg(unix)]
+fn resolved_shell_overrides(
+    config: &LanguageServer,
+    shell: &ShellEnv,
+    inherited_path: Option<&std::ffi::OsStr>,
+    inherited_gopath: Option<&std::ffi::OsStr>,
+    inherited_gomodcache: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut env = Vec::new();
+    if !config.env.contains_key("PATH") {
+        env.push(("PATH", merge_paths(inherited_path, &shell.path)));
+    }
+    if is_go_server(config) {
+        if !config.env.contains_key("GOPATH") && inherited_gopath.is_none() {
+            if let Some(gopath) = &shell.gopath {
+                env.push(("GOPATH", gopath.clone()));
+            }
+        }
+        if !config.env.contains_key("GOMODCACHE") && inherited_gomodcache.is_none() {
+            if let Some(gomodcache) = &shell.gomodcache {
+                env.push(("GOMODCACHE", gomodcache.clone()));
+            }
+        }
+    }
+    env
+}
+
+#[cfg(unix)]
+async fn parse_shell_env<R: tokio::io::AsyncBufRead + Unpin>(
+    output: &mut R,
+    limit: u64,
+) -> std::io::Result<ShellEnv> {
+    use std::{ffi::OsString, io, os::unix::ffi::OsStringExt};
+
+    enum EnvKey {
+        Path,
+        Gopath,
+        Gomodcache,
+    }
+
+    async fn read_field<R: tokio::io::AsyncBufRead + Unpin>(
+        output: &mut R,
+        limit: u64,
+        consumed: &mut u64,
+        field: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        field.clear();
+        *consumed += output.read_until(0, field).await? as u64;
+        if *consumed > limit {
+            return Err(io::Error::other("Shell startup output exceeded 64 KiB"));
+        }
+        if field.pop() != Some(0) {
+            return Err(io::Error::other(
+                "Login shell did not return complete environment",
+            ));
+        }
+        Ok(())
+    }
+
+    let mut field = Vec::new();
+    let mut consumed = 0;
+    loop {
+        read_field(output, limit, &mut consumed, &mut field).await?;
+        if field == b"PEER_ENV" {
+            break;
+        }
+    }
+
+    let mut path = None;
+    let mut gopath = None;
+    let mut gomodcache = None;
+    loop {
+        read_field(output, limit, &mut consumed, &mut field).await?;
+        if field == b"PEER_END" {
+            break;
+        }
+        let key = match field.as_slice() {
+            b"PATH" => EnvKey::Path,
+            b"GOPATH" => EnvKey::Gopath,
+            b"GOMODCACHE" => EnvKey::Gomodcache,
+            _ => {
+                return Err(io::Error::other(
+                    "Login shell returned unexpected environment key",
+                ));
+            }
+        };
+        read_field(output, limit, &mut consumed, &mut field).await?;
+        let value = (!field.is_empty()).then(|| OsString::from_vec(std::mem::take(&mut field)));
+        match key {
+            EnvKey::Path => path = value,
+            EnvKey::Gopath => gopath = value,
+            EnvKey::Gomodcache => gomodcache = value,
+        }
+    }
+
+    let path = path.ok_or_else(|| io::Error::other("Login shell did not return PATH"))?;
+    Ok(ShellEnv {
+        path,
+        gopath,
+        gomodcache,
+    })
+}
+
+#[cfg(unix)]
+async fn login_shell_env() -> Option<&'static ShellEnv> {
+    static ENV: tokio::sync::OnceCell<Option<ShellEnv>> = tokio::sync::OnceCell::const_new();
+    ENV.get_or_init(|| async {
+        match read_login_shell_env().await {
+            Ok(env) => Some(env),
             Err(error) => {
-                eprintln!("Cannot read login-shell PATH: {error}; using inherited PATH");
+                eprintln!(
+                    "Cannot read login-shell environment: {error}; using inherited environment"
+                );
                 None
             }
         }
     })
     .await
-    .as_deref()
+    .as_ref()
 }
 
-#[cfg(target_os = "macos")]
-async fn read_login_shell_path() -> std::io::Result<std::ffi::OsString> {
-    use std::{ffi::OsString, io, os::unix::ffi::OsStringExt};
+#[cfg(unix)]
+fn detach_controlling_tty(command: &mut Command) {
+    extern "C" {
+        fn setsid() -> std::ffi::c_int;
+    }
+    // SAFETY: `setsid` is POSIX async-signal-safe and performs no allocations
+    // or Rust runtime calls after fork. Detaching from any controlling TTY
+    // prevents interactive shells from reading `/dev/tty` or stopping on
+    // SIGTTIN/SIGTTOU when Peer is launched from a terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+async fn read_login_shell_env() -> std::io::Result<ShellEnv> {
+    use std::{ffi::OsString, io};
 
     const LIMIT: u64 = 64 * 1024;
     let shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".into());
+        .unwrap_or_else(|| default_login_shell().into());
     // A leading '-' selects login mode without tcsh's standalone-only -l flag.
     let mut login_name = OsString::from("-");
     login_name.push(Path::new(&shell).file_name().unwrap_or(shell.as_os_str()));
-    let mut child = Command::new(&shell)
+    let mut command = Command::new(&shell);
+    command
         .arg0(login_name)
         .arg("-i")
         // Do not run shell startup files in the repository being inspected.
-        .current_dir(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+        .current_dir(
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .unwrap_or_else(|| "/".into()),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    detach_controlling_tty(&mut command);
+    let mut child = command.spawn()?;
+    let probe = shell_env_probe(Path::new(&shell));
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         // tcsh's -c disables interactive startup state even with -i.
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("Missing shell stdin"))?;
-        stdin
-            .write_all(b"printf '\\0PEER_PATH\\0%s\\0' \"$PATH\"\nexit\n")
-            .await?;
+        stdin.write_all(probe).await?;
         drop(stdin);
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("Missing shell stdout"))?;
         let mut output = BufReader::new(stdout.take(LIMIT + 1));
-        let mut field = Vec::new();
-        let mut consumed = 0;
-        let mut marker_seen = false;
         // A startup background job may retain stdout after the shell exits.
         // Read through the complete NUL frame, not through pipe EOF.
-        let path = loop {
-            field.clear();
-            consumed += output.read_until(0, &mut field).await? as u64;
-            if consumed > LIMIT {
-                return Err(io::Error::other("Shell startup output exceeded 64 KiB"));
-            }
-            if field.pop() != Some(0) {
-                return Err(io::Error::other("Login shell did not return PATH"));
-            }
-            if marker_seen {
-                if field.is_empty() {
-                    return Err(io::Error::other("Login shell did not return PATH"));
-                }
-                break OsString::from_vec(field);
-            }
-            marker_seen = field == b"PEER_PATH";
-        };
+        let env = parse_shell_env(&mut output, LIMIT).await?;
         let status = child.wait().await?;
         if !status.success() {
             return Err(io::Error::other(format!(
                 "Login shell exited with {status}"
             )));
         }
-        Ok(path)
+        Ok(env)
     })
     .await
     .unwrap_or_else(|_| {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Login-shell PATH discovery timed out",
+            "Login-shell environment discovery timed out",
         ))
     });
     if result.is_err() {
@@ -192,10 +426,21 @@ async fn read_login_shell_path() -> std::io::Result<std::ffi::OsString> {
 impl Client {
     pub async fn start(config: &LanguageServer, root: &Path) -> Result<Self, NavigationError> {
         let mut command = Command::new(&config.executable);
-        #[cfg(target_os = "macos")]
-        if !config.env.contains_key("PATH") {
-            if let Some(path) = login_shell_path().await {
-                command.env("PATH", path);
+        #[cfg(unix)]
+        if needs_login_shell_env(config) {
+            if let Some(shell) = login_shell_env().await {
+                let inherited_path = std::env::var_os("PATH");
+                let inherited_gopath = std::env::var_os("GOPATH");
+                let inherited_gomodcache = std::env::var_os("GOMODCACHE");
+                for (key, value) in resolved_shell_overrides(
+                    config,
+                    shell,
+                    inherited_path.as_deref(),
+                    inherited_gopath.as_deref(),
+                    inherited_gomodcache.as_deref(),
+                ) {
+                    command.env(key, value);
+                }
             }
         }
         command
@@ -761,5 +1006,174 @@ mod tests {
         );
         assert!(!client.alive());
         root.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parse_shell_env_reads_path_and_go_vars_and_stops_at_end_marker() {
+        let stream = concat!(
+            "login banner\ninteractive banner\0",
+            "PEER_ENV\0",
+            "PATH\0/home/me/.gvm/bin:/usr/bin\0",
+            "GOPATH\0/home/me/.gvm/pkgsets/go1.24/global\0",
+            "GOMODCACHE\0/home/me/go cache/mod\0",
+            "PEER_END\0",
+            "trailing background job output without nul",
+        );
+        let mut reader = BufReader::new(stream.as_bytes());
+        let env = parse_shell_env(&mut reader, 64 * 1024).await.unwrap();
+        assert_eq!(env.path, "/home/me/.gvm/bin:/usr/bin");
+        assert_eq!(
+            env.gopath.as_deref(),
+            Some(std::ffi::OsStr::new("/home/me/.gvm/pkgsets/go1.24/global"))
+        );
+        assert_eq!(
+            env.gomodcache.as_deref(),
+            Some(std::ffi::OsStr::new("/home/me/go cache/mod"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parse_shell_env_omits_empty_go_vars_and_rejects_malformed_frames() {
+        let minimal = b"\0PEER_ENV\0PATH\0/usr/bin\0GOPATH\0\0GOMODCACHE\0\0PEER_END\0";
+        let env = parse_shell_env(&mut BufReader::new(&minimal[..]), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(env.path, "/usr/bin");
+        assert_eq!(env.gopath, None);
+        assert_eq!(env.gomodcache, None);
+
+        for invalid in [
+            b"\0PEER_ENV\0PATH\0\0PEER_END\0".as_slice(),
+            b"\0PEER_ENV\0GOPATH\0/tmp/gp\0PEER_END\0".as_slice(),
+            b"\0PEER_ENV\0PATH\0/usr/bin\0UNKNOWN\0x\0PEER_END\0".as_slice(),
+            b"\0PEER_ENV\0PATH\0/usr/bin\0".as_slice(),
+        ] {
+            assert!(
+                parse_shell_env(&mut BufReader::new(invalid), 64 * 1024)
+                    .await
+                    .is_err(),
+                "expected malformed shell env frame to fail: {:?}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+
+        assert!(parse_shell_env(&mut BufReader::new(&minimal[..]), 16)
+            .await
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_paths_preserves_session_overrides_while_preferring_shell_over_system_dirs() {
+        use std::ffi::OsStr;
+
+        // macOS Finder-style minimal PATH
+        assert_eq!(
+            merge_paths(
+                Some(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+                OsStr::new("/Users/me/.gvm/bin:/opt/homebrew/bin:/usr/bin:/bin"),
+            ),
+            "/Users/me/.gvm/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+
+        // Linux desktop-style minimal PATH
+        assert_eq!(
+            merge_paths(
+                Some(OsStr::new(
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
+                )),
+                OsStr::new("/home/me/.gvm/bin:/home/me/.cargo/bin:/usr/local/bin:/usr/bin:/bin"),
+            ),
+            "/home/me/.gvm/bin:/home/me/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/games:/snap/bin"
+        );
+
+        // Terminal/CI inherited PATH keeps active toolchains ahead of login-shell defaults
+        assert_eq!(
+            merge_paths(
+                Some(OsStr::new(
+                    "/opt/hostedtoolcache/go/1.26.8/x64/bin::/home/runner/go/bin:/usr/local/bin:/usr/bin:/bin"
+                )),
+                OsStr::new("/home/runner/.gvm/bin:/usr/local/bin:/usr/bin:/bin"),
+            ),
+            "/opt/hostedtoolcache/go/1.26.8/x64/bin:/home/runner/go/bin:/home/runner/.gvm/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_shell_overrides_scopes_go_vars_and_respects_precedence() {
+        use std::ffi::OsStr;
+
+        let servers = crate::navigation::default_servers();
+        let mut go = servers.iter().find(|s| s.id == "go").unwrap().clone();
+        let mut ts = servers
+            .iter()
+            .find(|s| s.id == "typescript")
+            .unwrap()
+            .clone();
+        let mut custom_go = ts.clone();
+        custom_go.id = "custom-go".into();
+        custom_go.languages = [("go".into(), "go".into())].into();
+
+        let shell = ShellEnv {
+            path: "/home/me/.gvm/bin:/usr/bin".into(),
+            gopath: Some("/home/me/.gvm/pkgsets/go1.24/global".into()),
+            gomodcache: Some("/home/me/.gvm/modcache".into()),
+        };
+
+        // GUI launch (no inherited GOPATH/GOMODCACHE): Go servers receive all three.
+        for server in [&go, &custom_go] {
+            let resolved = resolved_shell_overrides(
+                server,
+                &shell,
+                Some(OsStr::new("/usr/bin:/bin")),
+                None,
+                None,
+            );
+            assert_eq!(
+                resolved,
+                vec![
+                    ("PATH", "/home/me/.gvm/bin:/usr/bin:/bin".into()),
+                    ("GOPATH", "/home/me/.gvm/pkgsets/go1.24/global".into()),
+                    ("GOMODCACHE", "/home/me/.gvm/modcache".into()),
+                ]
+            );
+        }
+
+        // Non-Go server receives PATH only, never GOPATH/GOMODCACHE.
+        let resolved_ts =
+            resolved_shell_overrides(&ts, &shell, Some(OsStr::new("/usr/bin:/bin")), None, None);
+        assert_eq!(
+            resolved_ts,
+            vec![("PATH", "/home/me/.gvm/bin:/usr/bin:/bin".into())]
+        );
+
+        // Inherited GOPATH / GOMODCACHE (e.g. active terminal `gvm use` or explicit empty) wins.
+        let resolved_inherited = resolved_shell_overrides(
+            &go,
+            &shell,
+            Some(OsStr::new("/home/me/.gvm/go1.22/bin:/usr/bin")),
+            Some(OsStr::new("/home/me/.gvm/pkgsets/go1.22/global")),
+            Some(OsStr::new("")),
+        );
+        assert_eq!(
+            resolved_inherited,
+            vec![(
+                "PATH",
+                "/home/me/.gvm/go1.22/bin:/home/me/.gvm/bin:/usr/bin".into()
+            )]
+        );
+
+        // Explicit server config env always wins, including empty overrides.
+        go.env.insert("PATH".into(), "/custom/bin".into());
+        go.env.insert("GOPATH".into(), "".into());
+        go.env.insert("GOMODCACHE".into(), "/custom/mod".into());
+        assert!(resolved_shell_overrides(&go, &shell, None, None, None).is_empty());
+        assert!(!needs_login_shell_env(&go));
+
+        ts.env.insert("PATH".into(), "/custom/bin".into());
+        assert!(!needs_login_shell_env(&ts));
     }
 }
