@@ -518,7 +518,24 @@ async fn configured_server_runtime_path_is_authoritative_under_finder_path() {
     app.shutdown_navigation().await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+fn unix_test_shells() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        vec!["/bin/zsh", "/bin/bash", "/bin/sh", "/bin/tcsh", "/bin/csh"]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let shells: Vec<_> = ["/bin/zsh", "/bin/bash", "/bin/sh", "/bin/tcsh", "/bin/csh"]
+            .into_iter()
+            .filter(|shell| Path::new(shell).is_file())
+            .collect();
+        assert!(!shells.is_empty(), "No supported Unix login shell found");
+        shells
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
     use std::os::unix::{fs::symlink, fs::PermissionsExt};
@@ -562,7 +579,7 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
                 r#"{"type":"commonjs"}"#,
             )
             .unwrap();
-            assert!(Command::new("/usr/bin/mkfifo")
+            assert!(Command::new("mkfifo")
                 .arg(home.join("startup-input"))
                 .status()
                 .unwrap()
@@ -590,41 +607,46 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
                 fs::write(&launcher, body).unwrap();
                 fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            // Both login and interactive startup files contribute to the PATH.
-            // Startup banners and spaces in directories must not corrupt it.
+            // Both login and interactive startup files contribute to PATH and Go env.
+            // Startup banners and spaces in directories must not corrupt them.
             // The background reader retains stdout until the parent kills it;
-            // PATH discovery must finish without waiting for that pipe's EOF.
+            // discovery must finish without waiting for that pipe's EOF.
             fs::write(
                 home.join(".zprofile"),
-                "printf 'login banner\\n'\nexport PATH=\"$HOME/server bin:$PATH\"\n",
+                "printf 'login banner\\n'\nexport PATH=\"$HOME/server bin:$PATH\"\nexport GOPATH=\"$HOME/gvm pkgset\"\n",
             )
             .unwrap();
             fs::write(
                 home.join(".zshrc"),
-                "printf 'interactive banner\\n'\nexport PATH=\"$HOME/runtime bin:$PATH\"\n/bin/cat \"$HOME/startup-input\" &\nprintf '%s' \"$!\" > \"$HOME/startup.pid\"\n",
+                "printf 'interactive banner\\n'\nexport PATH=\"$HOME/runtime bin:$PATH\"\nexport GOMODCACHE=\"$HOME/gvm modcache\"\n/bin/cat \"$HOME/startup-input\" &\nprintf '%s' \"$!\" > \"$HOME/startup.pid\"\n",
             )
             .unwrap();
             fs::write(
                 home.join(".bash_profile"),
-                "printf 'login banner\\n'\nexport PATH=\"$HOME/server bin:$PATH\"\n. \"$HOME/.bashrc\"\n",
+                "printf 'login banner\\n'\nexport PATH=\"$HOME/server bin:$PATH\"\nexport GOPATH=\"$HOME/gvm pkgset\"\n. \"$HOME/.bashrc\"\n",
             )
             .unwrap();
             fs::write(
                 home.join(".bashrc"),
-                "printf 'interactive banner\\n'\nexport PATH=\"$HOME/runtime bin:$PATH\"\n",
+                "printf 'interactive banner\\n'\nexport PATH=\"$HOME/runtime bin:$PATH\"\nexport GOMODCACHE=\"$HOME/gvm modcache\"\n",
+            )
+            .unwrap();
+            fs::write(
+                home.join(".profile"),
+                "printf 'login banner\\n'\nexport PATH=\"$HOME/runtime bin:$HOME/server bin:$PATH\"\nexport GOPATH=\"$HOME/gvm pkgset\"\nexport GOMODCACHE=\"$HOME/gvm modcache\"\n",
             )
             .unwrap();
             fs::write(
                 home.join(".login"),
-                "echo login banner\nsetenv PATH \"$HOME/server bin:$PATH\"\n",
+                "echo login banner\nsetenv PATH \"$HOME/server bin:$PATH\"\nsetenv GOPATH \"$HOME/gvm pkgset\"\n",
             )
             .unwrap();
             fs::write(
                 home.join(".cshrc"),
-                "echo interactive banner\nif ($?prompt) setenv PATH \"$HOME/runtime bin:$PATH\"\n",
+                "echo interactive banner\nif ($?prompt) setenv PATH \"$HOME/runtime bin:$PATH\"\nif ($?prompt) setenv GOMODCACHE \"$HOME/gvm modcache\"\n",
             )
             .unwrap();
-            for shell in ["/bin/zsh", "/bin/bash", "/bin/tcsh", "/bin/csh"] {
+            for shell in unix_test_shells() {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -644,7 +666,7 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
                 if shell == "/bin/zsh" {
                     // Clean up even when the isolated navigation assertions failed.
                     let startup_pid = fs::read_to_string(home.join("startup.pid")).unwrap();
-                    assert!(Command::new("/bin/kill")
+                    assert!(Command::new("kill")
                         .arg(startup_pid)
                         .status()
                         .unwrap()
@@ -662,6 +684,17 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
         }
     };
     assert_eq!(std::env::var("PATH").unwrap(), FINDER_PATH);
+    let expected_gopath = home
+        .join("gvm pkgset")
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let expected_gomodcache = home
+        .join("gvm modcache")
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let env_log = home.join("fake-env.json");
     let (repo, _store, app) = fixture();
     // Keep every preset enabled to exercise extension-based dispatch, not just
     // a renamed TypeScript server. These are protocol fixtures, not analyzers.
@@ -699,6 +732,11 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
         }
     }
     let mut preferences = app.store.read().unwrap().preferences;
+    for server in &mut servers {
+        server
+            .env
+            .insert("PEER_FAKE_ENV_LOG".into(), env_log.to_str().unwrap().into());
+    }
     preferences.language_servers = servers.clone();
     app.save_preferences(preferences.clone()).unwrap();
     let snapshot = app
@@ -728,10 +766,13 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
             let configured = &mut preferences.language_servers[index];
             configured.executable = executable.into();
             configured.env.remove("PATH");
+            configured.env.remove("GOPATH");
+            configured.env.remove("GOMODCACHE");
             if let Some(path) = path {
                 configured.env.insert("PATH".into(), path.clone());
             }
             app.save_preferences(preferences.clone()).unwrap();
+            let _ = fs::remove_file(&env_log);
             for extension in server.languages.keys() {
                 let caller = format!("call_{extension}.{extension}");
                 let target = format!("defs_{extension}.{extension}");
@@ -774,6 +815,55 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
                     server.id
                 );
             }
+            let recorded: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
+            if server.id == "go" {
+                assert_eq!(
+                    recorded["GOPATH"].as_str(),
+                    Some(expected_gopath.as_str()),
+                    "{mode}"
+                );
+                assert_eq!(
+                    recorded["GOMODCACHE"].as_str(),
+                    Some(expected_gomodcache.as_str()),
+                    "{mode}"
+                );
+            } else {
+                assert!(
+                    recorded["GOPATH"].is_null(),
+                    "{} {mode} should not inherit GOPATH: {recorded}",
+                    server.id
+                );
+                assert!(
+                    recorded["GOMODCACHE"].is_null(),
+                    "{} {mode} should not inherit GOMODCACHE: {recorded}",
+                    server.id
+                );
+            }
+            app.shutdown_navigation().await;
+        }
+        if server.id == "go" {
+            let configured = &mut preferences.language_servers[index];
+            configured.executable = server.executable.clone();
+            configured.env.remove("PATH");
+            configured
+                .env
+                .insert("GOPATH".into(), "/explicit/gopath".into());
+            app.save_preferences(preferences.clone()).unwrap();
+            let _ = fs::remove_file(&env_log);
+            let definition = app
+                .navigate_symbol(request(&snapshot, "new", "call_go.go", 1, 17))
+                .await
+                .unwrap();
+            assert_eq!(definition.kind, "definitions");
+            let recorded: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
+            assert_eq!(recorded["GOPATH"].as_str(), Some("/explicit/gopath"));
+            assert_eq!(
+                recorded["GOMODCACHE"].as_str(),
+                Some(expected_gomodcache.as_str())
+            );
+            preferences.language_servers[index].env.remove("GOPATH");
             app.shutdown_navigation().await;
         }
         let extension = server.languages.keys().next().unwrap();
@@ -808,6 +898,157 @@ async fn login_shell_path_launches_servers_and_their_toolchains_from_finder() {
         println!("{}: all extensions resolved definitions/references; PATH and runtime failures respected", server.id);
     }
     assert_eq!(std::env::var("PATH").unwrap(), FINDER_PATH);
+    assert!(std::env::var_os("GOPATH").is_none());
+    app.shutdown_navigation().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_shell_env_preserves_terminal_session_and_handles_unset_go_vars() {
+    use std::os::unix::{fs::symlink, fs::PermissionsExt};
+
+    const CHILD_HOME: &str = "PEER_NAVIGATION_TERMINAL_TEST_HOME";
+    const CHILD_MODE: &str = "PEER_NAVIGATION_TERMINAL_TEST_MODE";
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-lsp.mjs");
+    let home = match std::env::var_os(CHILD_HOME) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let node = Command::new("node")
+                .args(["-p", "process.execPath"])
+                .output()
+                .unwrap();
+            assert!(node.status.success());
+            let node = String::from_utf8(node.stdout).unwrap();
+            let temporary = tempfile::tempdir().unwrap();
+            let home = temporary.path();
+            for dir in ["default bin", "session bin"] {
+                fs::create_dir(home.join(dir)).unwrap();
+                symlink(node.trim(), home.join(dir).join("node")).unwrap();
+                let launcher = home.join(dir).join("gopls");
+                let marker = home.join(dir).join("launched");
+                fs::write(
+                    &launcher,
+                    format!(
+                        "#!/bin/sh\nprintf '%s' '{dir}' > '{}'\nexec node \"$PEER_FAKE_SCRIPT\" \"$@\"\n",
+                        marker.display()
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // Intentionally leave GOPATH and GOMODCACHE unset in login-shell
+            // startup files to cover csh/tcsh unset-variable handling as well
+            // as non-gvm Go installations.
+            for (file, body) in [
+                (".zprofile", "export PATH=\"$HOME/default bin:$PATH\"\n"),
+                (".zshrc", "set -u\n"),
+                (
+                    ".bash_profile",
+                    "export PATH=\"$HOME/default bin:$PATH\"\n. \"$HOME/.bashrc\"\n",
+                ),
+                (".bashrc", "set -u\n"),
+                (".profile", "export PATH=\"$HOME/default bin:$PATH\"\n"),
+                (".login", "setenv PATH \"$HOME/default bin:$PATH\"\n"),
+                (".cshrc", ""),
+            ] {
+                fs::write(home.join(file), body).unwrap();
+            }
+            for shell in unix_test_shells() {
+                for mode in ["unset-go", "terminal-session"] {
+                    let _ = fs::remove_file(home.join("session bin/launched"));
+                    let _ = fs::remove_file(home.join("default bin/launched"));
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args([
+                            "--exact",
+                            "login_shell_env_preserves_terminal_session_and_handles_unset_go_vars",
+                            "--nocapture",
+                        ])
+                        .env_clear()
+                        .env("HOME", home)
+                        .env("ZDOTDIR", home)
+                        .env("SHELL", shell)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env(CHILD_HOME, home)
+                        .env(CHILD_MODE, mode);
+                    if mode == "terminal-session" {
+                        let session_path = std::env::join_paths([
+                            home.join("session bin"),
+                            std::path::PathBuf::from("/usr/bin"),
+                            std::path::PathBuf::from("/bin"),
+                        ])
+                        .unwrap();
+                        command
+                            .env("PATH", session_path)
+                            .env("GOPATH", home.join("session gopath"));
+                    } else {
+                        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+                    }
+                    let output = command.output().unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{shell} ({mode}) failed:\n{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+            return;
+        }
+    };
+    let mode = std::env::var(CHILD_MODE).unwrap();
+    let env_log = home.join(format!("env-{mode}.json"));
+    let (repo, _store, app) = fixture();
+    fs::write(
+        repo.path().join("call.go"),
+        "package main\nfunc caller() { answer() }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("defs.go"),
+        "package main\nfunc answer() int { return 42 }\n",
+    )
+    .unwrap();
+    let mut preferences = app.store.read().unwrap().preferences;
+    let mut servers = default_servers();
+    let go = servers.iter_mut().find(|server| server.id == "go").unwrap();
+    go.env
+        .insert("PEER_FAKE_SCRIPT".into(), script.to_str().unwrap().into());
+    go.env
+        .insert("PEER_FAKE_ENV_LOG".into(), env_log.to_str().unwrap().into());
+    preferences.language_servers = servers;
+    app.save_preferences(preferences).unwrap();
+    let snapshot = app
+        .open_repository(repo.path().to_str().unwrap(), Some(Comparison::default()))
+        .await
+        .unwrap();
+    let definition = app
+        .navigate_symbol(request(&snapshot, "new", "call.go", 1, 17))
+        .await
+        .unwrap();
+    assert_eq!(definition.kind, "definitions");
+    assert_eq!(definition.locations[0].path, "defs.go");
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
+    if mode == "terminal-session" {
+        assert_eq!(
+            fs::read_to_string(home.join("session bin/launched")).unwrap(),
+            "session bin"
+        );
+        assert_eq!(
+            recorded["GOPATH"].as_str(),
+            Some(home.join("session gopath").to_str().unwrap())
+        );
+        assert!(recorded["GOMODCACHE"].is_null());
+    } else {
+        assert_eq!(
+            fs::read_to_string(home.join("default bin/launched")).unwrap(),
+            "default bin"
+        );
+        assert!(recorded["GOPATH"].is_null());
+        assert!(recorded["GOMODCACHE"].is_null());
+    }
     app.shutdown_navigation().await;
 }
 
