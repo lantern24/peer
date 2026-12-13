@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/lantern24/peer/compare/v0.6.1...v0.7.0) (2026-12-13)
+
+
+### Features
+
+* **navigation:** Recover Unix login-shell Go env and PATH ([#47](https://github.com/lantern24/peer/issues/47)) ([0d057b1](https://github.com/lantern24/peer/commit/0d057b120404be73b211eadcfb409ec52dbf33b0))
+
 ## [0.6.1](https://github.com/lantern24/peer/compare/v0.6.0...v0.6.1) (2026-11-25)
 
 
