@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,8 +13,12 @@ import {
   useWorkerPool,
   type CodeViewHandle,
   type CodeViewItem,
+  type CodeViewProps,
   type CodeViewReactOptions,
+  type HunkExpansionRegion,
 } from "@pierre/diffs/react";
+import { asHighlightPool } from "./highlight-pool";
+import { attachZeroTileScrollHost } from "./scroll-host";
 import {
   ChevronDown,
   ChevronRight,
@@ -94,12 +99,44 @@ type Props = {
   ) => void;
 };
 
+function expansionMapFromActions(
+  actions: ViewportState["expanded"][string] | undefined,
+): Map<number, HunkExpansionRegion> {
+  const map = new Map<number, HunkExpansionRegion>();
+  if (!actions) return map;
+  for (const action of actions) {
+    const region = map.get(action.hunk) ?? { fromStart: 0, fromEnd: 0 };
+    const count = action.count ?? 30;
+    if (action.direction === "up" || action.direction === "both")
+      region.fromStart = Math.min(
+        region.fromStart + count,
+        Number.MAX_SAFE_INTEGER,
+      );
+    if (action.direction === "down" || action.direction === "both")
+      region.fromEnd = Math.min(
+        region.fromEnd + count,
+        Number.MAX_SAFE_INTEGER,
+      );
+    map.set(action.hunk, region);
+  }
+  return map;
+}
+
 const viewerCSS = `
   :host { --diffs-font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
     --diffs-bg-addition-override: var(--add-bg); --diffs-bg-deletion-override: var(--remove-bg);
     --diffs-bg-addition-emphasis-override: var(--add-word); --diffs-bg-deletion-emphasis-override: var(--remove-word);
     --diffs-fg-number-override: var(--muted); --diffs-bg-selection-override: var(--selection); }
   [data-diffs-header] { background: var(--surface); border-block: 1px solid var(--border); }
+  pre, code, [data-error-wrapper], [data-annotation-content], [data-decoration-bar-stack] {
+    isolation: auto !important;
+  }
+  code { contain: layout style !important; }
+  [data-code] { overflow: visible !important; }
+  [data-diffs-header][data-sticky] {
+    position: relative !important;
+    z-index: 4 !important;
+  }
 `;
 
 export const Viewer = forwardRef<ViewerHandle, Props>(
@@ -116,9 +153,11 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
       onComment,
       onReviewed,
       onScroll,
-      onError,
     } = props;
     const viewer = useRef<CodeViewHandle<ReviewComment, undefined>>(null);
+    const codeViewRoot = useRef<HTMLDivElement | null>(null);
+    const scrollbarRef = useRef<HTMLDivElement>(null);
+    const spacerRef = useRef<HTMLDivElement>(null);
     const scroll = useRef(0);
     const surface = useRef<HTMLDivElement>(null);
     const symbol = useRef<SymbolPosition | null>(null);
@@ -139,10 +178,10 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
       position: SymbolPosition;
     } | null>(null);
     const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-    const [highlighterVersion, setHighlighterVersion] = useState(0);
     const [selectedLine, setSelectedLine] =
       useState<ViewportState["selectedLine"]>(null);
     const pool = useWorkerPool();
+    const highlightPool = asHighlightPool(pool);
     const refs = useRef(props);
     refs.current = props;
     const entries = useMemo(
@@ -545,27 +584,75 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
       };
     }, [contextMenu]);
 
+    useLayoutEffect(() => {
+      const root = codeViewRoot.current;
+      const scrollbar = scrollbarRef.current;
+      const spacer = spacerRef.current;
+      if (!root || !scrollbar || !spacer) return;
+      return attachZeroTileScrollHost(root, scrollbar, spacer, () =>
+        viewer.current?.getInstance(),
+      );
+    }, []);
+
     useEffect(() => {
-      let active = true;
-      pool
-        ?.setRenderOptions({
-          useTokenTransformer: true,
-          theme: rendererThemeId(theme),
-          tokenizeMaxLineLength: 1500,
-          maxLineDiffLength: 1500,
-          lineDiffType: "word-alt",
-        })
-        .then(() => {
-          if (active) setHighlighterVersion((v) => v + 1);
-        })
-        .catch((error) => {
-          if (active) onError(String(error));
-          recordDiagnosticError("highlight.options.error", error);
-        });
+      const instance = viewer.current?.getInstance();
       return () => {
-        active = false;
+        // @pierre/diffs CodeView assigns debug globals in setup() without
+        // clearing them in cleanUp(); clear them so unmounted instances can GC.
+        const win = window as Window & {
+          __INSTANCE?: unknown;
+          __TOGGLE?: unknown;
+        };
+        if (instance && win.__INSTANCE === instance) {
+          delete win.__INSTANCE;
+          delete win.__TOGGLE;
+        }
       };
-    }, [pool, theme, onError]);
+    }, []);
+
+    const expandAllHunks = useCallback(
+      (
+        id: string,
+        rendered: {
+          item: { fileDiff: { cacheKey?: string; hunks: unknown[] } };
+          instance: {
+            expandHunk: (
+              hunk: number,
+              direction: "up" | "down" | "both",
+              count?: number,
+            ) => void;
+            onThemeChange: () => void;
+          };
+        },
+      ) => {
+        const actions: ViewportState["expanded"][string] = [];
+        for (let i = 0; i <= rendered.item.fileDiff.hunks.length; i++) {
+          actions.push({
+            hunk: i,
+            direction: "both",
+            count: Number.MAX_SAFE_INTEGER,
+          });
+        }
+        expansions.current[id] = actions;
+        const invalidated =
+          highlightPool && rendered.item.fileDiff.cacheKey
+            ? highlightPool.setDiffExpansions(
+                rendered.item.fileDiff.cacheKey,
+                "full",
+              )
+            : false;
+        replaying.current = true;
+        for (const action of actions)
+          rendered.instance.expandHunk(
+            action.hunk,
+            action.direction,
+            action.count,
+          );
+        replaying.current = false;
+        if (invalidated) rendered.instance.onThemeChange();
+      },
+      [highlightPool],
+    );
 
     const navigate = useCallback(
       (
@@ -603,8 +690,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
             .find((entry) => entry.item.id === id);
           if (rendered?.type === "diff") {
             // Search and comment jumps must also reach lines inside collapsed context.
-            for (let i = 0; i <= rendered.item.fileDiff.hunks.length; i++)
-              rendered.instance.expandHunk(i, "both", Number.MAX_SAFE_INTEGER);
+            expandAllHunks(id, rendered);
             instance?.render(true);
           }
           handle.scrollTo({
@@ -652,7 +738,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
           }
         }
       },
-      [revealSearchMatch],
+      [revealSearchMatch, expandAllHunks],
     );
     const jump = useCallback(
       (
@@ -844,7 +930,6 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
         const isCollapsed = collapsed.has(entry.id);
         const key = JSON.stringify([
           snapshot.id,
-          highlighterVersion,
           value?.content.fingerprint,
           value?.content.deferred,
           value?.content.tabWidth,
@@ -925,15 +1010,30 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
         itemCache.current.set(entry.id, { key, item });
         return item;
       });
-    }, [
-      snapshot,
-      codeSelection,
-      loaded,
-      errors,
-      queue.comments,
-      collapsed,
-      highlighterVersion,
-    ]);
+    }, [snapshot, codeSelection, loaded, errors, queue.comments, collapsed]);
+
+    const selectedReady =
+      selected === null ||
+      Boolean(loaded[selected]) ||
+      Boolean(errors[selected]) ||
+      Boolean(entries.get(selected)?.deferred);
+    useEffect(() => {
+      if (!selectedReady || restoring.current) return;
+      const instance = viewer.current?.getInstance();
+      if (!instance) return;
+      // Reconcile loaded heights first, then request at most one visible
+      // unloaded placeholder at a time so expanding its real height pushes
+      // below-the-fold placeholders out of view before they ever load.
+      instance.render(true);
+      const nextUnloaded = instance
+        .getRenderedItems()
+        .find(
+          (rendered) =>
+            !refs.current.loaded[rendered.id] &&
+            !refs.current.errors[rendered.id],
+        );
+      if (nextUnloaded) refs.current.onLoad(nextUnloaded.id);
+    }, [selectedReady, selected, loaded, errors, snapshot.id]);
 
     useEffect(() => {
       const target = pendingJump.current;
@@ -986,6 +1086,13 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
           context?.type === "diff" &&
           !expansionRestored.current.has(context.instance)
         ) {
+          const invalidated =
+            highlightPool && context.item.fileDiff.cacheKey
+              ? highlightPool.setDiffExpansions(
+                  context.item.fileDiff.cacheKey,
+                  expansionMapFromActions(state.expanded[id]),
+                )
+              : false;
           replaying.current = true;
           for (const action of state.expanded[id])
             context.instance.expandHunk(
@@ -994,6 +1101,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
               action.count,
             );
           replaying.current = false;
+          if (invalidated) context.instance.onThemeChange();
           expansionRestored.current.add(context.instance);
           handle.getInstance()?.render(true);
         }
@@ -1034,16 +1142,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
             context.type === "diff" &&
             file.content.fingerprint !== state.fingerprints?.[anchor.id]
           ) {
-            for (
-              let hunk = 0;
-              hunk <= context.item.fileDiff.hunks.length;
-              hunk++
-            )
-              context.instance.expandHunk(
-                hunk,
-                "both",
-                Number.MAX_SAFE_INTEGER,
-              );
+            expandAllHunks(anchor.id, context);
             instance?.render(true);
           }
           // Keep a semantic target while the virtualizer measures wrapped rows;
@@ -1104,6 +1203,8 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
       snapshot.comparison.view,
       highlightTarget,
       restoreScroll,
+      highlightPool,
+      expandAllHunks,
     ]);
 
     const options = useMemo<CodeViewReactOptions<ReviewComment, undefined>>(
@@ -1248,6 +1349,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
             instrumented.current.add(context.instance);
             const expand = context.instance.expandHunk;
             context.instance.expandHunk = (hunk, direction, count) => {
+              let invalidated = false;
               if (!replaying.current) {
                 const actions = (expansions.current[id] ??= []);
                 const existing = actions.find(
@@ -1261,15 +1363,30 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
                     Number.MAX_SAFE_INTEGER,
                   );
                 else actions.push({ hunk, direction, count: amount });
+                if (highlightPool && context.item.fileDiff.cacheKey) {
+                  invalidated = highlightPool.setDiffExpansions(
+                    context.item.fileDiff.cacheKey,
+                    expansionMapFromActions(actions),
+                  );
+                }
               }
               expand(hunk, direction, count);
+              if (invalidated) context.instance.onThemeChange();
             };
             const recorded = expansions.current[id];
             if (recorded?.length) {
+              const invalidated =
+                highlightPool && context.item.fileDiff.cacheKey
+                  ? highlightPool.setDiffExpansions(
+                      context.item.fileDiff.cacheKey,
+                      expansionMapFromActions(recorded),
+                    )
+                  : false;
               replaying.current = true;
               for (const action of recorded)
                 expand(action.hunk, action.direction, action.count);
               replaying.current = false;
+              if (invalidated) context.instance.onThemeChange();
               expansionRestored.current.add(context.instance);
             }
           }
@@ -1304,8 +1421,30 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
               });
             }
           }
-          if (!content && !props.errors[id])
-            queueMicrotask(() => props.onLoad(id));
+          const selectedId = props.selected;
+          const waitingForSelected =
+            selectedId !== null &&
+            id !== selectedId &&
+            !props.loaded[selectedId] &&
+            !props.errors[selectedId] &&
+            !entries.get(selectedId)?.deferred;
+          if (
+            !content &&
+            !props.errors[id] &&
+            !waitingForSelected &&
+            !restoring.current
+          ) {
+            const firstUnloaded = viewer.current
+              ?.getInstance()
+              ?.getRenderedItems()
+              .find(
+                (rendered) =>
+                  !refs.current.loaded[rendered.id] &&
+                  !refs.current.errors[rendered.id],
+              );
+            if (!firstUnloaded || firstUnloaded.id === id)
+              queueMicrotask(() => props.onLoad(id));
+          }
         },
       }),
       [
@@ -1314,9 +1453,11 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
         preferences.codeFontSize,
         theme,
         props.navigationOnly,
+        entries,
         positionAt,
         highlightTarget,
         highlightSearch,
+        highlightPool,
       ],
     );
 
@@ -1424,6 +1565,186 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
       ],
     );
 
+    const handleSelectedLinesChange = useCallback<
+      NonNullable<
+        CodeViewProps<ReviewComment, undefined>["onSelectedLinesChange"]
+      >
+    >((selection) => {
+      const range = selection?.range;
+      setSelectedLine(
+        selection && range && (range.endSide ?? range.side) === range.side
+          ? {
+              id: selection.id,
+              line: Math.min(range.start, range.end),
+              endLine:
+                range.start === range.end
+                  ? undefined
+                  : Math.max(range.start, range.end),
+              side: range.side === "deletions" ? "old" : "new",
+            }
+          : null,
+      );
+    }, []);
+
+    const handleScroll = useCallback<
+      NonNullable<CodeViewProps<ReviewComment, undefined>["onScroll"]>
+    >(
+      (top, instance) => {
+        scroll.current = top;
+        const current = refs.current;
+        if (current.snapshot.comparison.view === "changes") {
+          // Use the virtualizer's logical offsets, not overscanned DOM nodes.
+          // Only a file boundary changes React state; scrolling within a file
+          // stays independent of the navigator and never initiates a jump.
+          const files = current.snapshot.files;
+          let low = 0;
+          let high = files.length - 1;
+          let active: string | undefined;
+          while (low <= high) {
+            const middle = (low + high) >>> 1;
+            const fileTop = instance.getTopForItem(files[middle].id);
+            if (fileTop === undefined) break;
+            if (fileTop <= top + 1) {
+              active = files[middle].id;
+              low = middle + 1;
+            } else high = middle - 1;
+          }
+          if (active && active !== current.selected) {
+            // Moving on cancels an unfinished jump to a still-loading file.
+            if (pendingJump.current?.id !== active) pendingJump.current = null;
+            current.onActiveFileChange(current.snapshot.id, active);
+          }
+        }
+        onScroll(top);
+      },
+      [onScroll],
+    );
+
+    const renderGutterUtility = useCallback<
+      NonNullable<
+        CodeViewProps<ReviewComment, undefined>["renderGutterUtility"]
+      >
+    >(
+      (getHoveredLine, item) => (
+        <button
+          className="gutter-comment"
+          aria-label="Comment on line"
+          title={`Comment on line or selected range (${shortcutLabel("selectCommentRange")} on line numbers)`}
+          onPointerDownCapture={(event) => {
+            // Keep the renderer's line-selection gesture from moving the
+            // slotted + button before its click can open the composer.
+            event.stopPropagation();
+            // Preserve source text selection until the click reads its range.
+            event.preventDefault();
+          }}
+          onClick={() => {
+            const current = refs.current;
+            const hovered = getHoveredLine();
+            if (
+              !hovered ||
+              !current.loaded[item.id] ||
+              current.loaded[item.id].content.deferred
+            )
+              return;
+            const side =
+              "side" in hovered
+                ? hovered.side === "deletions"
+                  ? "deletions"
+                  : "additions"
+                : undefined;
+            const feedbackSide =
+              current.snapshot.comparison.view === "changes"
+                ? side === "deletions"
+                  ? "old"
+                  : "new"
+                : (current.navigationSide ?? "new");
+            let selection = viewer.current?.getSelectedLines();
+            // Shared lines use the comment's coordinates, not navigation's A/B choice.
+            const textSelection = sourceSelection(feedbackSide);
+            if (
+              textSelection?.id === item.id &&
+              textSelection.side === feedbackSide
+            ) {
+              const { start, end } = textSelection.range;
+              if (
+                start.line !== end.line ||
+                start.character !== end.character
+              ) {
+                selection = {
+                  id: item.id,
+                  range: {
+                    start: start.line + 1,
+                    // Text ranges exclude their endpoint at column zero.
+                    end: end.line + (end.character > 0 ? 1 : 0),
+                    side,
+                  },
+                };
+              }
+            }
+            const range = selection?.range;
+            const inRange =
+              selection?.id === item.id &&
+              range &&
+              range.side === side &&
+              (range.endSide ?? side) === side &&
+              hovered.lineNumber >= Math.min(range.start, range.end) &&
+              hovered.lineNumber <= Math.max(range.start, range.end);
+            const start = inRange
+              ? Math.min(range.start, range.end)
+              : hovered.lineNumber;
+            const end = inRange ? Math.max(range.start, range.end) : start;
+            current.onComment(
+              item.id,
+              start,
+              current.snapshot.comparison.view === "changes"
+                ? feedbackSide
+                : undefined,
+              end > start ? end : undefined,
+            );
+          }}
+        >
+          <Plus size={13} />
+        </button>
+      ),
+      [sourceSelection],
+    );
+
+    const renderAnnotation = useCallback<
+      NonNullable<CodeViewProps<ReviewComment, undefined>["renderAnnotation"]>
+    >(
+      (annotation) => (
+        <div className="inline-comment">
+          <div className="inline-comment-label">
+            <span className="avatar">Y</span>
+            <strong>You</strong>
+            <span className="muted">
+              {annotation.metadata.scope === "file"
+                ? "File comment"
+                : annotation.metadata.anchor.endLine
+                  ? `Lines ${annotation.metadata.anchor.line}–${annotation.metadata.anchor.endLine}`
+                  : `Line ${annotation.metadata.anchor.line}`}
+            </span>
+          </div>
+          <p>{annotation.metadata.body}</p>
+        </div>
+      ),
+      [],
+    );
+
+    const renderCodeViewFooter = useCallback(
+      () => (
+        <div className="viewer-footer">
+          {snapshot.comparison.view === "changes"
+            ? `${snapshot.files.length} changed files · `
+            : ""}
+          {props.navigationOnly
+            ? `Read-only source · ${shortcutLabel("navigateBackAlternative")} to go back`
+            : "Read-only source · Your feedback is saved locally"}
+        </div>
+      ),
+      [snapshot.comparison.view, snapshot.files.length, props.navigationOnly],
+    );
+
     return (
       <div
         ref={surface}
@@ -1486,164 +1807,28 @@ export const Viewer = forwardRef<ViewerHandle, Props>(
           });
         }}
       >
-        <CodeView<ReviewComment>
-          ref={viewer}
-          className="code-view"
-          items={items}
-          options={options}
-          onSelectedLinesChange={(selection) => {
-            const range = selection?.range;
-            setSelectedLine(
-              selection && range && (range.endSide ?? range.side) === range.side
-                ? {
-                    id: selection.id,
-                    line: Math.min(range.start, range.end),
-                    endLine:
-                      range.start === range.end
-                        ? undefined
-                        : Math.max(range.start, range.end),
-                    side: range.side === "deletions" ? "old" : "new",
-                  }
-                : null,
-            );
-          }}
-          onScroll={(top, instance) => {
-            scroll.current = top;
-            const current = refs.current;
-            if (current.snapshot.comparison.view === "changes") {
-              // Use the virtualizer's logical offsets, not overscanned DOM nodes.
-              // Only a file boundary changes React state; scrolling within a file
-              // stays independent of the navigator and never initiates a jump.
-              const files = current.snapshot.files;
-              let low = 0;
-              let high = files.length - 1;
-              let active: string | undefined;
-              while (low <= high) {
-                const middle = (low + high) >>> 1;
-                const fileTop = instance.getTopForItem(files[middle].id);
-                if (fileTop === undefined) break;
-                if (fileTop <= top + 1) {
-                  active = files[middle].id;
-                  low = middle + 1;
-                } else high = middle - 1;
-              }
-              if (active && active !== current.selected) {
-                // Moving on cancels an unfinished jump to a still-loading file.
-                if (pendingJump.current?.id !== active)
-                  pendingJump.current = null;
-                current.onActiveFileChange(current.snapshot.id, active);
-              }
-            }
-            onScroll(top);
-          }}
-          renderCustomHeader={renderHeader}
-          renderGutterUtility={(getHoveredLine, item) => (
-            <button
-              className="gutter-comment"
-              aria-label="Comment on line"
-              title={`Comment on line or selected range (${shortcutLabel("selectCommentRange")} on line numbers)`}
-              onPointerDownCapture={(event) => {
-                // Keep the renderer's line-selection gesture from moving the
-                // slotted + button before its click can open the composer.
-                event.stopPropagation();
-                // Preserve source text selection until the click reads its range.
-                event.preventDefault();
-              }}
-              onClick={() => {
-                const hovered = getHoveredLine();
-                if (
-                  !hovered ||
-                  !loaded[item.id] ||
-                  loaded[item.id].content.deferred
-                )
-                  return;
-                const side =
-                  "side" in hovered
-                    ? hovered.side === "deletions"
-                      ? "deletions"
-                      : "additions"
-                    : undefined;
-                const feedbackSide =
-                  snapshot.comparison.view === "changes"
-                    ? side === "deletions"
-                      ? "old"
-                      : "new"
-                    : (props.navigationSide ?? "new");
-                let selection = viewer.current?.getSelectedLines();
-                // Shared lines use the comment's coordinates, not navigation's A/B choice.
-                const textSelection = sourceSelection(feedbackSide);
-                if (
-                  textSelection?.id === item.id &&
-                  textSelection.side === feedbackSide
-                ) {
-                  const { start, end } = textSelection.range;
-                  if (
-                    start.line !== end.line ||
-                    start.character !== end.character
-                  ) {
-                    selection = {
-                      id: item.id,
-                      range: {
-                        start: start.line + 1,
-                        // Text ranges exclude their endpoint at column zero.
-                        end: end.line + (end.character > 0 ? 1 : 0),
-                        side,
-                      },
-                    };
-                  }
-                }
-                const range = selection?.range;
-                const inRange =
-                  selection?.id === item.id &&
-                  range &&
-                  range.side === side &&
-                  (range.endSide ?? side) === side &&
-                  hovered.lineNumber >= Math.min(range.start, range.end) &&
-                  hovered.lineNumber <= Math.max(range.start, range.end);
-                const start = inRange
-                  ? Math.min(range.start, range.end)
-                  : hovered.lineNumber;
-                const end = inRange ? Math.max(range.start, range.end) : start;
-                onComment(
-                  item.id,
-                  start,
-                  snapshot.comparison.view === "changes"
-                    ? feedbackSide
-                    : undefined,
-                  end > start ? end : undefined,
-                );
-              }}
-            >
-              <Plus size={13} />
-            </button>
-          )}
-          renderAnnotation={(annotation) => (
-            <div className="inline-comment">
-              <div className="inline-comment-label">
-                <span className="avatar">Y</span>
-                <strong>You</strong>
-                <span className="muted">
-                  {annotation.metadata.scope === "file"
-                    ? "File comment"
-                    : annotation.metadata.anchor.endLine
-                      ? `Lines ${annotation.metadata.anchor.line}–${annotation.metadata.anchor.endLine}`
-                      : `Line ${annotation.metadata.anchor.line}`}
-                </span>
-              </div>
-              <p>{annotation.metadata.body}</p>
-            </div>
-          )}
-          renderCodeViewFooter={() => (
-            <div className="viewer-footer">
-              {snapshot.comparison.view === "changes"
-                ? `${snapshot.files.length} changed files · `
-                : ""}
-              {props.navigationOnly
-                ? `Read-only source · ${shortcutLabel("navigateBackAlternative")} to go back`
-                : "Read-only source · Your feedback is saved locally"}
-            </div>
-          )}
-        />
+        <div className="code-view-shell">
+          <CodeView<ReviewComment>
+            ref={viewer}
+            containerRef={codeViewRoot}
+            className="code-view"
+            items={items}
+            options={options}
+            onSelectedLinesChange={handleSelectedLinesChange}
+            onScroll={handleScroll}
+            renderCustomHeader={renderHeader}
+            renderGutterUtility={renderGutterUtility}
+            renderAnnotation={renderAnnotation}
+            renderCodeViewFooter={renderCodeViewFooter}
+          />
+          <div
+            ref={scrollbarRef}
+            className="code-view-scrollbar"
+            aria-hidden="true"
+          >
+            <div ref={spacerRef} className="code-view-scrollbar-spacer" />
+          </div>
+        </div>
         {contextMenu && (
           <div
             className="navigation-context-menu"

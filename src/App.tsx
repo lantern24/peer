@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { WorkerPoolContextProvider } from "@pierre/diffs/react";
-import HighlightWorker from "@pierre/diffs/worker/worker.js?worker";
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { WorkerPoolContext } from "@pierre/diffs/react";
 import { open, save, confirm } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { listen } from "@tauri-apps/api/event";
@@ -34,7 +40,7 @@ import {
   type ReviewQueue,
   type Snapshot,
 } from "./types";
-import { applyTheme, builtins, registerThemes, type Theme } from "./themes";
+import { applyTheme, builtins, type Theme } from "./themes";
 import { parseDiff } from "./parse-diff";
 import { Viewer, type LoadedFile, type ViewerHandle } from "./Viewer";
 import { FileTree } from "./FileTree";
@@ -49,7 +55,7 @@ import { RepositorySwitcher } from "./RepositorySwitcher";
 import { RepositoryLocation } from "./RepositoryLocation";
 import { CommitHistory, commitDate } from "./CommitHistory";
 import { textMatches, type SourceMatch } from "./search";
-import { HighlightCacheBudget } from "./HighlightCacheBudget";
+import { HighlightPool } from "./highlight-pool";
 import { SourceCache } from "./memory";
 import { retainFile, sourceLines } from "./loaded-file";
 import { useNavigation } from "./useNavigation";
@@ -65,33 +71,6 @@ import {
   registerDiagnosticContext,
 } from "./diagnostics";
 
-const poolOptions = {
-  workerFactory: () => {
-    recordDiagnostic("highlight.worker.start");
-    const worker = new HighlightWorker();
-    worker.addEventListener("error", (event) =>
-      recordDiagnosticError(
-        "highlight.worker.error",
-        event.error ?? event.message,
-      ),
-    );
-    worker.addEventListener("messageerror", () =>
-      recordDiagnostic("highlight.worker.messageerror"),
-    );
-    return worker;
-  },
-  poolSize: 1,
-  totalASTLRUCacheSize: 12,
-};
-const highlighterOptions = {
-  useTokenTransformer: true,
-  theme: "inspector-github-light",
-  preferredHighlighter: "shiki-wasm" as const,
-  tokenizeMaxLineLength: 1500,
-  maxLineDiffLength: 1500,
-  lineDiffType: "word-alt" as const,
-};
-registerThemes(builtins);
 const emptyQueue: ReviewQueue = { comments: [], reviewed: {} };
 
 function limiter(concurrency: number) {
@@ -153,7 +132,7 @@ export default function App() {
   snapshotRef.current = snapshot;
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
-  const codeCache = useRef(new SourceCache<LoadedFile>(8 * 1024 * 1024, 8));
+  const codeCache = useRef(new SourceCache<LoadedFile>(4 * 1024 * 1024, 4));
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
   const selectionRef = useRef(selected);
@@ -192,11 +171,7 @@ export default function App() {
     media.addEventListener("change", listener);
     return () => media.removeEventListener("change", listener);
   }, []);
-  const themes = useMemo<Theme[]>(() => {
-    const themes = [...builtins, ...imported];
-    registerThemes(themes);
-    return themes;
-  }, [imported]);
+  const themes = useMemo<Theme[]>(() => [...builtins, ...imported], [imported]);
   const dark =
     preferences.appearance.mode === "system"
       ? systemDark
@@ -209,7 +184,15 @@ export default function App() {
           ? preferences.appearance.darkTheme
           : preferences.appearance.lightTheme),
     ) ?? builtins[dark ? 1 : 0];
+  const [highlightPool] = useState(() => new HighlightPool(theme));
   useEffect(() => applyTheme(theme), [theme]);
+  useEffect(() => {
+    highlightPool.setTheme(theme);
+  }, [highlightPool, theme]);
+  useEffect(() => {
+    highlightPool.clearCaches();
+  }, [highlightPool, snapshot?.id]);
+  useEffect(() => () => highlightPool.terminate(), [highlightPool]);
 
   const openRepository = useCallback(
     async (
@@ -1040,12 +1023,15 @@ export default function App() {
   const totalDeletes =
     snapshot?.files.reduce((sum, file) => sum + file.deletions, 0) ?? 0;
 
+  // HighlightPool implements the WorkerPoolManager surface consumed by
+  // @pierre/diffs while keeping Shiki/Oniguruma exclusively inside the lazy
+  // worker and enforcing a tight combined AST budget.
+  const workerPoolValue = highlightPool as unknown as NonNullable<
+    ComponentProps<typeof WorkerPoolContext.Provider>["value"]
+  >;
+
   return (
-    <WorkerPoolContextProvider
-      poolOptions={poolOptions}
-      highlighterOptions={highlighterOptions}
-    >
-      <HighlightCacheBudget scope={snapshot?.id} />
+    <WorkerPoolContext.Provider value={workerPoolValue}>
       <div
         className="app"
         data-repository={snapshot?.repository.name ?? ""}
@@ -1815,6 +1801,6 @@ export default function App() {
           </Modal>
         )}
       </div>
-    </WorkerPoolContextProvider>
+    </WorkerPoolContext.Provider>
   );
 }
