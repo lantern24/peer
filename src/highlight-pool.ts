@@ -879,6 +879,10 @@ export class HighlightPool {
     bytes: number,
   ): void {
     this.deleteEntry(kind, key);
+    if (this.maxEntries <= 0 || bytes > this.maxBytes) {
+      this.syncTestMetrics();
+      return;
+    }
     if (kind === "file") this.fileCache.set(key, entry as FileCacheEntry);
     else this.diffCache.set(key, entry as DiffCacheEntry);
     const id = this.lruKey(kind, key);
@@ -904,7 +908,6 @@ export class HighlightPool {
     for (const [id, meta] of this.lru) {
       if (this.lru.size <= this.maxEntries && this.totalBytes <= this.maxBytes)
         break;
-      if (id === keepId && this.lru.size === 1) break;
       if (id === keepId) continue;
       this.deleteEntry(meta.kind, meta.key);
     }

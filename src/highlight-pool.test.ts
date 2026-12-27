@@ -109,6 +109,21 @@ describe("HighlightPool", () => {
     await Promise.resolve();
     expect(pool.getCacheUsage().entries).toBe(2);
 
+    // Oversized file delivers to the active consumer without being retained over budget.
+    const oversized = {
+      name: "huge.ts",
+      contents: "const huge = 1;",
+      cacheKey: "huge",
+    };
+    pool.highlightFileAST(consumer, oversized);
+    workers[0].replyFile(3, 2000);
+    await Promise.resolve();
+    expect(consumer.onHighlightSuccess).toHaveBeenCalledTimes(4);
+    expect(pool.getFileResultCache(oversized)).toBeUndefined();
+    expect(pool.getCacheUsage().bytes).toBeLessThanOrEqual(1200);
+    expect(pool.getFileResultCache(fileB)).toBeDefined();
+    expect(pool.getFileResultCache(fileC)).toBeDefined();
+
     pool.terminate();
   });
 
