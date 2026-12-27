@@ -680,6 +680,7 @@ describe("Version-aware navigation", () => {
     for (const side of ["old", "new"] as const) {
       await symbol("asdf", side);
       await key("F12");
+      await $(".navigation-version").waitForExist();
       await sourceContains(side === "old" ? "version A" : "version B");
       expect(await tabColumns()).toBeCloseTo(4, 1);
       await setTabWidth(6);
@@ -695,6 +696,7 @@ describe("Version-aware navigation", () => {
     }
     await symbol("keep");
     await key("F12");
+    await $(".navigation-version").waitForExist();
     await sourceContains("export function keep");
     expect(await tabColumns()).toBeCloseTo(8, 1);
     await setTabWidth(6);
