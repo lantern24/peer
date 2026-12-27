@@ -2,6 +2,43 @@
 
 Reference machine: Apple M2, macOS 26.5.2 (25F84 / Darwin 25.5.0). The native app uses WKWebView with a configured 1440 × 940 window. The test-only configuration keeps its window above other windows to avoid occlusion-related rendering pauses; production windows retain normal behavior. Development tools: Rust 1.88 and Node.js 26.7.
 
+## WebContent memory reduction — 2026-12-26 JST
+
+Reduced macOS WKWebView (`com.apple.WebKit.WebContent`) physical footprint (measured via `footprint -p <pid>`, including compressed memory) across five sources of retained memory:
+
+1. **CoreAnimation scroll tiles:** replaced wide native `overflow: auto` scrolling on `.code-view` with a clipped viewport driven by a narrow native scrollbar rail (`src/scroll-host.ts`), keeping code rendering in the window framebuffer without accumulating tiled IOSurface backing stores.
+2. **Retained HAST trees:** replaced `@pierre/diffs`'s default worker pool with a lightweight coordinator (`src/highlight-pool.ts`) backed by packed typed-array (`Int32Array`/`Uint8Array`) token buffers (`src/highlight-ast.ts`) transferred zero-copy from the worker and lazily materialized per line, with hunk-and-expansion-scoped highlighting on diffs over 400 lines.
+3. **Worker consolidation & lazy lifecycle:** unified diff parsing and Oniguruma/WASM Shiki highlighting into one lazy worker (`src/viewer-worker.ts`, `src/highlight.worker.ts`) that terminates after 15 seconds idle while keeping plain-text fallback synchronous on the main thread.
+4. **Tighter cache budgets & string deduplication:** narrowed highlight cache to 4 MiB / 8 entries and Code source LRU to 4 MiB / 4 files (active file pinned), deduplicated unchanged lines across `deletionLines`/`additionLines` (`src/loaded-file.ts`), serialized off-screen placeholder loading in `src/Viewer.tsx` to avoid initial multi-file load bursts, and memoized `CodeView` slot/callback props.
+
+Local verification on Apple M2 (Darwin 27.2.0, Tauri debug build with embedded test driver, unlocked desktop under `caffeinate`):
+
+- `npm test`: 14 test files, 52 tests passed (including new contract tests in `src/highlight-ast.test.ts` and `src/highlight-pool.test.ts`).
+- `cargo test -p peer-core --locked`: all unit and integration tests passed (2 optional real-server tests ignored).
+- `npm run build` and `npm run build:test-app`: TypeScript, Vite production bundle, and native test build passed.
+- `npm run test:desktop`: all 8 native specs passed (106 scenarios across `review`, `sidebars`, `shortcuts`, `navigation`, `repositories`, `history`, `diagnostics`, and `repository-watch`), with enforced viewer performance budgets within target:
+
+| Measurement              | Observed p95 |   Target |
+| ------------------------ | -----------: | -------: |
+| Scrolling frame interval |        18 ms |  < 33 ms |
+| Warm file navigation     |        57 ms | < 100 ms |
+
+- `PEER_MEMORY_TEST=1 PEER_MEMORY_REPORT=docs/memory-macos.json npm run test:desktop`: passed (`memory.spec.ts`, 100 TypeScript files × 1,000 lines, 10,000 changed lines, two Changes passes, refresh, 100 Code files, return to Changes). Raw record updated in [memory-macos.json](memory-macos.json):
+
+| WebContent physical footprint | Previous |   After | Change |
+| ----------------------------- | -------: | ------: | -----: |
+| Startup (file 0)              |  257 MiB | 123 MiB |   -52% |
+| Changes pass 1, file 20       |  398 MiB | 136 MiB |   -66% |
+| Changes pass 1, file 50       |  307 MiB | 194 MiB |   -37% |
+| Changes pass 1, file 100      |  416 MiB | 213 MiB |   -49% |
+| Changes pass 2, file 100      |  607 MiB | 240 MiB |   -60% |
+| After refresh                 |  695 MiB | 206 MiB |   -70% |
+| After 100 Code files          |  645 MiB | 181 MiB |   -72% |
+| Return to Changes             |  666 MiB | 164 MiB |   -75% |
+| Peak across full 300-file run |  979 MiB | 274 MiB |   -72% |
+
+The Rust/Tauri main process stayed at 28–36 MiB. Highlight cache dropped from 22.3 MiB (2 diffs) to 287 KiB (8 diffs) in Changes and from 22.0 MiB (4 files) to 2.1 MiB (8 files) in Code. During continuous rapid navigation across 100–200 large changed files (while the lazy worker is active and before its 15-second idle release), WebContent temporarily rises to 213–244 MiB (274 MiB peak) due to WebKit's allocator/swapchain retention and active worker heap, then drops back below 200 MiB in Code (`181 MiB`) and on return to Changes (`164 MiB`). This is local macOS WKWebView verification on Apple M2, not a hosted CI run or Windows/Linux runtime check.
+
 ## Repository shortcut fixture readiness — 2026-11-13 JST
 
 [PR #44's desktop job](https://github.com/lantern24/peer/actions/runs/43325240409/job/131555931513) passed the repository-switcher scenarios but failed the history and repository-monitoring setup hooks. Both required the switcher tooltip to equal the repository path; the new shortcut hint made that incidental text comparison invalid.

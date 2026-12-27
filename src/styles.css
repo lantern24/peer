@@ -619,11 +619,68 @@ p {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.code-view-shell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
 .code-view {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  min-width: 0;
+  overflow: clip;
+  position: relative;
   background: var(--bg);
+}
+/* Prevent WebKit from promoting CodeView's wide virtualized wrapper into a
+   CoreAnimation tiled layer; scroll positioning is driven by scroll-host.ts.
+   Keep layout/style containment (without paint) so sidebar or sticky updates
+   never re-layout unrelated code subtrees. */
+.code-view > div:not([data-code-view-header]):not([data-code-view-footer]) {
+  height: auto !important;
+  contain: layout style !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+.code-view
+  > div:not([data-code-view-header]):not([data-code-view-footer])
+  > div:first-child {
+  width: 0;
+  pointer-events: none;
+}
+.code-view
+  > div:not([data-code-view-header]):not([data-code-view-footer])
+  > div:nth-child(2) {
+  position: relative !important;
+  top: 0px !important;
+  bottom: auto !important;
+  isolation: auto !important;
+  contain: layout style !important;
+  width: 100%;
+}
+.code-view > [data-code-view-footer] {
+  position: absolute !important;
+  left: 0;
+  right: 0;
+  top: -9999px;
+}
+.code-view-scrollbar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  z-index: 5;
+  contain: strict;
+}
+.code-view-scrollbar-spacer {
+  width: 1px;
+  pointer-events: none;
 }
 .viewer-surface {
   display: flex;
@@ -757,7 +814,7 @@ p {
   align-items: center;
   gap: 7px;
   min-height: 44px;
-  padding: 7px 12px;
+  padding: 7px 18px 7px 12px;
   background: var(--surface);
   color: var(--fg);
   border-bottom: 1px solid var(--border);

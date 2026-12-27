@@ -30,4 +30,8 @@ it("drops duplicate diff strings while preserving full source and search coordin
   expect(sourceLines(retainFile(content), "new")).toEqual(
     newContent.split("\n"),
   );
+  // Unchanged lines outside hunks and context lines inside hunks should remain
+  // identical across both sides after deduplication.
+  expect(diff.deletionLines[50]).toBe(diff.additionLines[50]);
+  expect(diff.deletionLines[2]).toBe(diff.additionLines[2]);
 });

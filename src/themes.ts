@@ -4,7 +4,7 @@ import oneDark from "@shikijs/themes/one-dark-pro";
 import dracula from "@shikijs/themes/dracula";
 import latte from "@shikijs/themes/catppuccin-latte";
 import mocha from "@shikijs/themes/catppuccin-mocha";
-import { registerCustomTheme, type ThemeRegistration } from "@pierre/diffs";
+import type { ThemeRegistration } from "@pierre/diffs";
 import type { ImportedTheme } from "./types";
 
 export type Theme = ImportedTheme & { builtin?: boolean };
@@ -22,19 +22,29 @@ export const builtins: Theme[] = [
   definition: definition as ThemeRegistration,
   builtin: true,
 }));
-const registered = new Set<string>();
-export function registerThemes(themes: Theme[]) {
-  for (const theme of themes) {
-    // Namespaced built-ins avoid conflicts with Pierre's own lazy theme catalog.
-    const name = rendererThemeId(theme);
-    if (!registered.has(name)) {
-      registerCustomTheme(name, async () => ({ ...theme.definition, name }));
-      registered.add(name);
-    }
-  }
-}
 export const rendererThemeId = (theme: Theme) =>
   theme.builtin ? `inspector-${theme.id}` : theme.id;
+
+export function themeStylesFor(theme: Theme): string {
+  const vars = themeVariables(theme);
+  const colors = theme.definition.colors ?? {};
+  const fg = vars["--fg"];
+  const bg = vars["--bg"];
+  let styles = `color:${fg};background-color:${bg};--diffs-fg:${fg};--diffs-bg:${bg};`;
+  const addition =
+    colors["gitDecoration.addedResourceForeground"] ??
+    colors["terminal.ansiGreen"];
+  if (addition) styles += `--diffs-addition-color:${addition};`;
+  const deletion =
+    colors["gitDecoration.deletedResourceForeground"] ??
+    colors["terminal.ansiRed"];
+  if (deletion) styles += `--diffs-deletion-color:${deletion};`;
+  const modified =
+    colors["gitDecoration.modifiedResourceForeground"] ??
+    colors["terminal.ansiBlue"];
+  if (modified) styles += `--diffs-modified-color:${modified};`;
+  return styles;
+}
 
 export function themeVariables(theme: Theme): Record<string, string> {
   const dark = theme.kind === "dark";

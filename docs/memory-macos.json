@@ -2,7 +2,7 @@
   "machine": {
     "cpu": "Apple M2",
     "platform": "darwin",
-    "release": "25.5.0"
+    "release": "27.2.0"
   },
   "fixture": {
     "files": 100,
@@ -14,151 +14,151 @@
     {
       "phase": "startup",
       "errors": [],
-      "highlightBytes": "11681940",
+      "highlightBytes": "36758",
       "highlightEntries": "1",
-      "loadedFiles": 11,
+      "loadedFiles": 1,
       "main": {
-        "bytes": 34603008,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 269484032,
-        "peakBytes": 521142272
+        "bytes": 128974848,
+        "peakBytes": 270532608
       }
     },
     {
       "phase": "changes-pass-1-file-20",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
-      "loadedFiles": 22,
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
+      "loadedFiles": 20,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 417333248,
-        "peakBytes": 615514112
+        "bytes": 142606336,
+        "peakBytes": 270532608
       }
     },
     {
       "phase": "changes-pass-1-file-50",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
-      "loadedFiles": 55,
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
+      "loadedFiles": 50,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 321912832,
-        "peakBytes": 823132160
+        "bytes": 203423744,
+        "peakBytes": 270532608
       }
     },
     {
       "phase": "changes-pass-1-file-100",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
       "loadedFiles": 100,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 436207616,
-        "peakBytes": 823132160
+        "bytes": 223346688,
+        "peakBytes": 270532608
       }
     },
     {
       "phase": "changes-pass-2-file-20",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
       "loadedFiles": 100,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 468713472,
-        "peakBytes": 823132160
+        "bytes": 249561088,
+        "peakBytes": 287309824
       }
     },
     {
       "phase": "changes-pass-2-file-50",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
       "loadedFiles": 100,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 531628032,
-        "peakBytes": 823132160
+        "bytes": 255852544,
+        "peakBytes": 287309824
       }
     },
     {
       "phase": "changes-pass-2-file-100",
       "errors": [],
-      "highlightBytes": "23371880",
-      "highlightEntries": "2",
+      "highlightBytes": "294064",
+      "highlightEntries": "8",
       "loadedFiles": 100,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 636485632,
-        "peakBytes": 893386752
+        "bytes": 251658240,
+        "peakBytes": 287309824
       }
     },
     {
       "phase": "changes-refresh",
       "errors": [],
-      "highlightBytes": "11685940",
-      "highlightEntries": "1",
-      "loadedFiles": 12,
+      "highlightBytes": "110274",
+      "highlightEntries": "3",
+      "loadedFiles": 4,
       "main": {
-        "bytes": 31457280,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 728760320,
-        "peakBytes": 1026555904
+        "bytes": 216006656,
+        "peakBytes": 287309824
       }
     },
     {
       "phase": "code-100-files",
       "errors": [],
-      "highlightBytes": "23108160",
-      "highlightEntries": "4",
-      "loadedFiles": 8,
+      "highlightBytes": "2206896",
+      "highlightEntries": "8",
+      "loadedFiles": 4,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 29360128,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 676331520,
-        "peakBytes": 1026555904
+        "bytes": 189792256,
+        "peakBytes": 287309824
       }
     },
     {
       "phase": "return-to-changes",
       "errors": [],
-      "highlightBytes": "11681940",
+      "highlightBytes": "36758",
       "highlightEntries": "1",
-      "loadedFiles": 12,
+      "loadedFiles": 2,
       "main": {
-        "bytes": 28311552,
-        "peakBytes": 40894464
+        "bytes": 30408704,
+        "peakBytes": 37748736
       },
       "webContent": {
-        "bytes": 698351616,
-        "peakBytes": 1026555904
+        "bytes": 171966464,
+        "peakBytes": 287309824
       }
     }
   ]
